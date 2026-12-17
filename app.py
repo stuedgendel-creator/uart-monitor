@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-# UART Monitor — дашборд: график, гистограмма, карточки статистики,
-# журнал аварий и отчётность с ограничением роста.
+# UART Monitor — дашборд: график с маркерами выбросов, гистограмма с
+# перцентилями, карточки статистики, журнал аварий, отчётность с
+# ограничением роста и экспорт сырых точек.
 # TEST_MODE = True — демо-генератор; False — реальный порт.
 
 import sys
@@ -36,13 +37,14 @@ RETENTION_DAYS = 30        # файлы старше этого срока уд�
 MAX_REPORTS_MB = 50        # суммарный лимит папки отчётов
 
 # --- Анти-мигание плашки ---
-BANNER_HOLD_ALARM = 4.0    # красная плашка живёт минимум 4 секунды
-BANNER_HOLD_WARN = 2.0     # жёлтая — минимум 2 секунды
-BANNER_HOLD_INFO = 4.0     # информационные сообщения (отчёт) — 4 секунды
+BANNER_HOLD_ALARM = 4.0
+BANNER_HOLD_WARN = 2.0
+BANNER_HOLD_INFO = 4.0
 # -------------------------------------------
 
 ACCENT = "#00c896"
 UI_ACCENT = "#7c6cf0"
+OUTLIER = "#ff9f43"
 GREEN, YELLOW, RED, GRAY = "#5cd67a", "#e8b944", "#e05050", "#9a9ab5"
 
 BANNER_ALARM = ("background: #3a1a1f; color: #ff7a7a; border-radius: 8px;"
@@ -62,6 +64,7 @@ QLabel { color: #9a9ab5; font-size: 12px; }
 #cardValue { color: #e8e8f2; font-size: 22px; font-weight: bold; }
 #valueLabel { color: #e8e8f2; font-size: 44px; font-weight: bold; }
 #statusLabel { font-size: 15px; font-weight: bold; color: #9a9ab5; }
+#durationLabel { color: #6a6a85; font-size: 11px; }
 #errorsTitle { color: #e8b944; font-size: 13px; font-weight: bold; }
 QListWidget {
     background: #1e1f28; color: #d0d0d0; border: 1px solid #2a2a40;
@@ -72,6 +75,11 @@ QPushButton {
     padding: 10px 22px; font-weight: bold; font-size: 14px;
 }
 QPushButton:hover { background: #948cf5; }
+#secondaryBtn {
+    background: #26263a; color: #c8c8d8; border: 1px solid #3a3a55;
+    border-radius: 8px; padding: 10px 18px; font-size: 13px;
+}
+#secondaryBtn:hover { background: #33334d; }
 QComboBox {
     background: #26263a; color: #e8e8f2; border: 1px solid #3a3a55;
     border-radius: 8px; padding: 8px 12px; font-size: 13px;
@@ -82,13 +90,18 @@ QComboBox {
 
 # ================= Политика отчётности =================
 
+def _report_files():
+    files = glob.glob(os.path.join(REPORTS_DIR, "session_*.csv"))
+    files += glob.glob(os.path.join(REPORTS_DIR, "raw_*.csv"))
+    return sorted(files, key=os.path.getmtime)
+
+
 def cleanup_reports():
     """Удаляет отчёты старше RETENTION_DAYS, затем подрезает папку до лимита."""
     if not os.path.isdir(REPORTS_DIR):
         return
     cutoff = _time.time() - RETENTION_DAYS * 86400
-    files = sorted(glob.glob(os.path.join(REPORTS_DIR, "session_*.csv")),
-                   key=os.path.getmtime)
+    files = _report_files()
     for f in list(files):
         if os.path.getmtime(f) < cutoff:
             os.remove(f)
@@ -101,14 +114,12 @@ def cleanup_reports():
 
 
 def reports_usage():
-    """Возвращает (число файлов, суммарный объём в МБ)."""
-    files = glob.glob(os.path.join(REPORTS_DIR, "session_*.csv"))
+    files = _report_files()
     return len(files), sum(os.path.getsize(f) for f in files) / 1024 / 1024
 
 
 def save_session_report(raw, alarms_by_minute, started_at):
-    """Сохраняет минутную свёртку сессии в CSV.
-    raw — список (t, value); alarms_by_minute — {номер_минуты: количество}."""
+    """Минутная свёртка сессии в CSV."""
     os.makedirs(REPORTS_DIR, exist_ok=True)
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     path = os.path.join(REPORTS_DIR, f"session_{stamp}.csv")
@@ -126,6 +137,21 @@ def save_session_report(raw, alarms_by_minute, started_at):
             w.writerow([f"{m:02d}:00", f"{min(vs):.3f}", f"{max(vs):.3f}",
                         f"{sum(vs)/len(vs):.3f}", len(vs),
                         alarms_by_minute.get(m, 0)])
+    return path
+
+
+def save_raw_export(raw, started_at):
+    """Экспорт сырых точек без свёртки: время_сессии;значение."""
+    os.makedirs(REPORTS_DIR, exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    path = os.path.join(REPORTS_DIR, f"raw_{stamp}.csv")
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh, delimiter=";")
+        w.writerow(["сырые точки сессии начатой",
+                    started_at.strftime("%Y-%m-%d %H:%M:%S")])
+        w.writerow(["время_сессии_с", "значение"])
+        for t, v in raw:
+            w.writerow([f"{t:.2f}", f"{v:.3f}"])
     return path
 
 
@@ -170,25 +196,29 @@ class Monitor(QMainWindow):
         self.resize(1100, 660)
         self.setStyleSheet(STYLE)
 
-        cleanup_reports()                    # политика: почистить при старте
+        cleanup_reports()
 
-        self.values = deque(maxlen=WINDOW_POINTS)   # для экрана
-        self.raw = []                        # сырые точки сессии для отчёта
+        self.values = deque(maxlen=WINDOW_POINTS)   # (t, value, smooth)
+        self.outliers = deque(maxlen=100)           # точки вне диапазона
+        self.raw = []
         self.alarms_by_minute = defaultdict(int)
         self.errors = deque(maxlen=100)
         self.running = False
         self.t = 0.0
-        self.alarm_text = None               # текст активной аварии
-        self.banner_hold = 0.0               # до этого времени плашку не гасим
-        self._kind = None                    # ALARM / WARN / OK / INFO
+        self.alarm_text = None
+        self.banner_hold = 0.0
+        self._kind = None
         self.smooth = None
         self.session_start = datetime.now()
+        self._start_mono = _time.monotonic()
 
         # --- Левая панель ---
         self.value_label = QLabel("—")
         self.value_label.setObjectName("valueLabel")
         self.status_label = QLabel("Остановлено")
         self.status_label.setObjectName("statusLabel")
+        self.duration_label = QLabel("Сессия: 00:00")
+        self.duration_label.setObjectName("durationLabel")
         card_min, self.c_min = make_card("МИНИМУМ")
         card_max, self.c_max = make_card("МАКСИМУМ")
         card_avg, self.c_avg = make_card("СРЕДНЕЕ")
@@ -201,6 +231,7 @@ class Monitor(QMainWindow):
         left.addWidget(QLabel("ед."))
         left.addSpacing(10)
         left.addWidget(self.status_label)
+        left.addWidget(self.duration_label)
         left.addSpacing(14)
         for c in (card_min, card_max, card_avg, card_err):
             left.addWidget(c)
@@ -217,6 +248,9 @@ class Monitor(QMainWindow):
         self.curve = self.plot.plot(pen=pg.mkPen(ACCENT, width=2))
         self.smooth_curve = self.plot.plot(
             pen=pg.mkPen("#7c6cf0", width=2, style=Qt.DashLine))
+        self.outlier_dots = self.plot.plot(
+            pen=None, symbol="o", symbolSize=7,
+            symbolBrush=pg.mkBrush(OUTLIER), symbolPen=None)
         self.lo_line = pg.InfiniteLine(pos=RANGE_MIN, angle=0,
                                        pen=pg.mkPen(YELLOW, style=Qt.DashLine))
         self.hi_line = pg.InfiniteLine(pos=RANGE_MAX, angle=0,
@@ -231,7 +265,7 @@ class Monitor(QMainWindow):
         plot_wrap.addWidget(self.plot, 1)
         plot_wrap.addWidget(self.alarm_banner)
 
-        # --- Гистограмма ---
+        # --- Гистограмма с перцентилями ---
         self.hist = pg.PlotWidget(title="Распределение значений")
         self.hist.setLabel("bottom", "Значение")
         self.hist.setLabel("left", "Сколько раз")
@@ -241,6 +275,16 @@ class Monitor(QMainWindow):
                                    height=np.zeros(HIST_BINS),
                                    brush=UI_ACCENT, pen=None)
         self.hist.addItem(self.bar)
+        self.pct_lines = {}
+        for pct, color, dash in (("p50", "#e8e8f2", Qt.SolidLine),
+                                 ("p95", YELLOW, Qt.DashLine),
+                                 ("p99", RED, Qt.DashDotLine)):
+            ln = pg.InfiniteLine(pos=HIST_LO, angle=90,
+                                 pen=pg.mkPen(color, width=1, style=dash))
+            self.hist.addItem(ln)
+            self.pct_lines[pct] = ln
+        self.pct_label = QLabel("p50: —   p95: —   p99: —")
+        self.pct_label.setAlignment(Qt.AlignCenter)
 
         # --- Журнал аварий ---
         self.err_title = QLabel("Журнал неисправностей")
@@ -256,6 +300,9 @@ class Monitor(QMainWindow):
         self.start_btn.clicked.connect(self.toggle)
         self.report_btn = QPushButton("Отчёт")
         self.report_btn.clicked.connect(self.on_report)
+        self.export_btn = QPushButton("Экспорт")
+        self.export_btn.setObjectName("secondaryBtn")
+        self.export_btn.clicked.connect(self.on_export)
         self.dot = QFrame(); self.dot.setObjectName("indicator")
         self.dot.setFixedSize(14, 14)
         self.dot.setStyleSheet("background:#555; border-radius:7px;")
@@ -267,11 +314,14 @@ class Monitor(QMainWindow):
         bottom.addWidget(self.speed_box)
         bottom.addWidget(self.start_btn)
         bottom.addWidget(self.report_btn)
+        bottom.addWidget(self.export_btn)
         bottom.addWidget(self.dot)
 
         # --- Компоновка ---
         center = QVBoxLayout()
+        center.setSpacing(4)
         center.addLayout(plot_wrap, 3)
+        center.addWidget(self.pct_label)
         center.addWidget(self.hist, 1)
 
         right = QVBoxLayout()
@@ -303,7 +353,6 @@ class Monitor(QMainWindow):
         self.reports_label.setText(f"Отчёты: {n} шт., {mb:.1f} из {MAX_REPORTS_MB} МБ")
 
     def _show_banner(self, text, css, hold):
-        """Единая точка показа плашки: текст, стиль и срок жизни."""
         self.alarm_banner.setText(text)
         self.alarm_banner.setStyleSheet(css)
         self.alarm_banner.show()
@@ -341,6 +390,16 @@ class Monitor(QMainWindow):
         self._show_banner(f"Отчёт сохранён: {path}", BANNER_OK, BANNER_HOLD_INFO)
         self._update_reports_label()
 
+    def on_export(self):
+        if not self.raw:
+            self._show_banner("Нет данных для экспорта — сначала запустите приём.",
+                              BANNER_INFO, BANNER_HOLD_INFO)
+            return
+        path = save_raw_export(self.raw, self.session_start)
+        self._show_banner(f"Сырые точки сохранены: {path}", BANNER_OK,
+                          BANNER_HOLD_INFO)
+        self._update_reports_label()
+
     def refresh(self):
         now = _time.monotonic()
 
@@ -354,6 +413,8 @@ class Monitor(QMainWindow):
                         0.85 * self.smooth + 0.15 * payload
                     self.values.append((self.t, payload, self.smooth))
                     self.raw.append((self.t, payload))
+                    if payload < RANGE_MIN or payload > RANGE_MAX:
+                        self.outliers.append((self.t, payload))
                 else:
                     self.alarms_by_minute[int(self.t // 60)] += 1
                     stamp = datetime.now().strftime("%H:%M:%S")
@@ -365,25 +426,44 @@ class Monitor(QMainWindow):
                     self.alarm_text = payload
                     self.banner_hold = max(self.banner_hold,
                                            now + BANNER_HOLD_ALARM)
-                    self._kind = None       # плашка обновится немедленно
+                    self._kind = None
 
         if self.values:
             xs, ys, sm = zip(*self.values)
             self.curve.setData(xs, ys)
             self.smooth_curve.setData(xs, sm)
+            if self.outliers:
+                ox, oy = zip(*self.outliers)
+                self.outlier_dots.setData(ox, oy)
+            else:
+                self.outlier_dots.setData([], [])
+
             cur, lo, hi = ys[-1], min(ys), max(ys)
             avg = sum(ys) / len(ys)
             self.value_label.setText(f"{cur:.2f}")
             self.c_min.setText(f"{lo:.2f}")
             self.c_max.setText(f"{hi:.2f}")
             self.c_avg.setText(f"{avg:.2f}")
+
             counts, _ = np.histogram(np.asarray(ys), bins=HIST_BINS,
                                      range=(HIST_LO, HIST_HI))
             self.bar.setOpts(height=counts)
 
+            arr = np.asarray(ys)
+            p50, p95, p99 = np.percentile(arr, [50, 95, 99])
+            for pct, val in self.pct_lines.items():
+                val.setPos({"p50": p50, "p95": p95, "p99": p99}[pct])
+            self.pct_label.setText(
+                f"p50: {p50:.2f}   p95: {p95:.2f}   p99: {p99:.2f}")
+
+            secs = max(0, int(_time.monotonic() - self._start_mono)) \
+                if self.running else 0
+            self.duration_label.setText(
+                f"Сессия: {secs // 60:02d}:{secs % 60:02d}")
+
         # --- Статус с анти-миганием ---
         if self.alarm_text is not None and now >= self.banner_hold:
-            self.alarm_text = None          # авария «истекла»
+            self.alarm_text = None
 
         out = bool(self.values) and (ys[-1] < RANGE_MIN or ys[-1] > RANGE_MAX)
 
@@ -395,7 +475,7 @@ class Monitor(QMainWindow):
                     f"[{RANGE_MIN} … {RANGE_MAX}]")
             self.banner_hold = max(self.banner_hold, now + BANNER_HOLD_WARN)
         elif now < self.banner_hold:
-            return                          # HOLD: держим как есть, не мигаем
+            return
         else:
             kind, text = "OK", None
 
@@ -422,7 +502,6 @@ class Monitor(QMainWindow):
                 self.dot.setStyleSheet(f"background:{GREEN}; border-radius:7px;")
 
     def closeEvent(self, event):
-        # Автоотчёт при закрытии окна, если сессия писала данные
         if self.raw:
             try:
                 save_session_report(self.raw, self.alarms_by_minute,
