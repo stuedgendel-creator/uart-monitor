@@ -1,0 +1,4 @@
+uart-venv/
+__pycache__/
+*.pyc
+reports/
